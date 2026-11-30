@@ -7,7 +7,7 @@ The rules Palisec applies before it co-signs an agent's transaction, in a form y
 
 | Path | What |
 |---|---|
-| `schema/` | The policy JSON Schema (1.5), the reason codes (`PS_*`), validation, the policy-change classifier and the **TypeScript reference evaluator** |
+| `schema/` | The policy JSON Schema (1.7), the reason codes (`PS_*`), validation, the policy-change classifier and the **TypeScript reference evaluator** |
 | `engine/` | The **Rust policy engine**, compiled to WebAssembly; the production evaluator |
 | `engine-wasm/` | The embedded WebAssembly build and the **parity suite**: shared fixtures plus a 20,000-case seeded fuzz run that the two engines must agree on, field for field |
 

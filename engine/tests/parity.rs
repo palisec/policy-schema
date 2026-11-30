@@ -1,4 +1,4 @@
-//! The native engine against the shared fixtures (packages/policy-engine/fixtures/parity.jsonl),
+//! The native engine against the shared fixtures (engine-wasm/fixtures/parity.jsonl),
 //! which hold the TypeScript reference evaluator's results. A `null` expectation means the
 //! reference refuses the input outright; the engine must refuse it too.
 

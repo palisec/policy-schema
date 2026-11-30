@@ -1,5 +1,7 @@
 import { REASON_CODES, RETRYABLE, type ReasonCode } from "./codes";
 import type {
+  AccountConfigKind,
+  AssetSimulation,
   CheckResult,
   Environment,
   EvaluationResult,
@@ -64,6 +66,9 @@ const LIVE_CHECKS: Omit<CheckResult, "status" | "detail">[] = [
   { id: "validate_onchain", label: "Smart-account validation of the Palisec signature", enforcement: "live" },
   { id: "submit", label: "Bundler submission and receipt reconciliation", enforcement: "live" },
 ];
+
+/** setApprovalForAll(address,bool). */
+export const SET_APPROVAL_FOR_ALL = "0xa22cb465";
 
 export function evaluate(
   policy: Policy | null,
@@ -136,6 +141,8 @@ export function evaluate(
 
   run("account_stop", "Emergency stop engaged by the account on the registry", () => accountStopCheck(policy!, intent, env, selector, value));
 
+  run("control", "Control of the account (Standard No. 1)", () => controlCheck(policy!, env));
+
   run("chain", "Chain and account binding", () => {
     if (intent.chain_id !== policy!.account.chain_id)
       return { status: "fail", code: "PS_TARGET_001", detail: `Chain ${intent.chain_id} does not match policy chain ${policy!.account.chain_id}.` };
@@ -150,6 +157,10 @@ export function evaluate(
     return { status: "pass", detail: "No deny rule matched." };
   });
 
+  run("deny_feed", "Imported deny lists", () => denyFeedCheck(intent, env));
+
+  run("account_config", "Changes to the account's own configuration", () => accountConfigCheck(policy!, intent, selector));
+
   const entry = policy?.contracts.allowlist.find((e) => e.address.toLowerCase() === intent.to.toLowerCase());
 
   run("target", "Target contract allowlist", () => {
@@ -161,6 +172,10 @@ export function evaluate(
 
   run("method", "Function selector", () => {
     if (!selector) return { status: "pass", detail: "Native transfer (no calldata)." };
+    // setApprovalForAll(operator, true) lets the operator move every token of the collection: an unlimited
+    // approval, denied even when the contract and the selector are allowlisted. Revoking (false) stays allowed.
+    if (selector === SET_APPROVAL_FOR_ALL && /[1-9a-f]/.test(intent.data.slice(74, 138).toLowerCase()))
+      return { status: "fail", code: "PS_APPROVAL_001", detail: "setApprovalForAll grants an operator every token of the collection; it is denied like an unlimited approval." };
     if (entry!.selectors.includes(selector as `0x${string}`)) return { status: "pass", detail: `Selector ${selector} is allowed.` };
     if (policy!.human_approval.require_for_unknown_methods)
       return { status: "review", code: "PS_HUMAN_001", detail: `Selector ${selector} is not allowlisted; policy routes unknown methods to human review.` };
@@ -239,7 +254,9 @@ export function evaluate(
 
   run("asset", "Asset safety (simulated balance changes, sell leg, tax, approvals)", () => assetCheck(policy!, intent, env, selector));
 
-  run("recovery", "Recoverable on Upoch (checkpoint, guardian)", () => recoveryCheck(policy!, env));
+  run("treasury", "Treasury guard (project-token destinations, daily sell cap, approvals, liquidity)", () => treasuryCheck(policy!, env));
+
+  run("recovery", "Recoverable with the recovery provider (checkpoint, guardian)", () => recoveryCheck(policy!, env));
 
   run("loss", "Loss limit (account value against the window's peak)", () => lossCheck(policy!, intent, env, selector, value));
 
@@ -469,25 +486,25 @@ function assetCheck(policy: Policy, intent: Intent, env: Environment, selector: 
   return { status: "pass", detail: parts.join("; ") + "." };
 }
 
-// ---------------------------------------------------------------- Upoch recovery (schema 1.2)
+// ---------------------------------------------------------------- recovery provider (schema 1.2)
 
-const UPOCH_READ_MAX_AGE = 60;
+const RECOVERY_READ_MAX_AGE = 60;
 
 /**
- * The agent must be recoverable on Upoch. The workflow is read from the Upoch ledger before evaluation
+ * The agent must be recoverable with the recovery provider. The workflow is read from the recovery provider ledger before evaluation
  * (an input, like the simulation); this applies the policy's rules to it. Order: availability,
  * workflow set, linked, active, has a checkpoint, guardian, checkpoint age.
  */
 function recoveryCheck(policy: Policy, env: Environment): Outcome {
-  const rules = policy.upoch_recovery;
-  if (!rules || !rules.require_upoch_recoverable) return { status: "pass", detail: "Upoch recovery is not required by this policy." };
+  const rules = policy.recovery_provider;
+  if (!rules || !rules.require_recoverable) return { status: "pass", detail: "Recovery with a provider is not required by this policy." };
   const unavailable = (why: string): Outcome =>
     rules.on_unavailable === "review"
       ? { status: "review", code: "PS_RECOVERY_003", detail: `${why} The policy holds this for a human instead of allowing it.` }
-      : { status: "fail", code: "PS_RECOVERY_003", detail: `${why} Without Upoch data the request fails closed.` };
-  const raw = env.upoch;
-  if (raw === undefined || raw === null) return unavailable("Upoch data unavailable.");
-  const u = recordOf(raw, "upoch");
+      : { status: "fail", code: "PS_RECOVERY_003", detail: `${why} Without recovery provider data the request fails closed.` };
+  const raw = env.recovery;
+  if (raw === undefined || raw === null) return unavailable("Recovery provider data unavailable.");
+  const u = recordOf(raw, "recovery");
   const wf = str(u.workflow_id, "workflow_id");
   const observed = intOf(u.observed_at, "observed_at");
   const linked = boolOf(u.linked, "linked");
@@ -496,17 +513,17 @@ function recoveryCheck(policy: Policy, env: Environment): Outcome {
   const last = u.last_checkpoint_at === null ? null : intOf(u.last_checkpoint_at, "last_checkpoint_at");
   const guardians = intOf(u.guardians, "guardians");
   const readAge = env.now - observed;
-  if (readAge > UPOCH_READ_MAX_AGE) return unavailable(`Upoch data is ${readAge}s old; maximum is ${UPOCH_READ_MAX_AGE}s.`);
-  if (wf === "") return { status: "fail", code: "PS_RECOVERY_001", detail: "No Upoch workflow is set for this agent." };
+  if (readAge > RECOVERY_READ_MAX_AGE) return unavailable(`Recovery provider data is ${readAge}s old; maximum is ${RECOVERY_READ_MAX_AGE}s.`);
+  if (wf === "") return { status: "fail", code: "PS_RECOVERY_001", detail: "No recovery workflow is set for this agent." };
   if (!linked)
-    return { status: "fail", code: "PS_RECOVERY_001", detail: `Upoch workflow ${wf} is not linked to this account: neither its owner nor a guardian is an owner of the account.` };
-  if (!active) return { status: "fail", code: "PS_RECOVERY_001", detail: `Upoch workflow ${wf} is paused.` };
-  if (count === 0 || last === null) return { status: "fail", code: "PS_RECOVERY_001", detail: `Upoch workflow ${wf} has no checkpoint.` };
-  if (rules.require_guardian && guardians === 0) return { status: "fail", code: "PS_RECOVERY_001", detail: `Upoch workflow ${wf} has no guardian.` };
+    return { status: "fail", code: "PS_RECOVERY_001", detail: `recovery workflow ${wf} is not linked to this account: neither its owner nor a guardian is an owner of the account.` };
+  if (!active) return { status: "fail", code: "PS_RECOVERY_001", detail: `recovery workflow ${wf} is paused.` };
+  if (count === 0 || last === null) return { status: "fail", code: "PS_RECOVERY_001", detail: `recovery workflow ${wf} has no checkpoint.` };
+  if (rules.require_guardian && guardians === 0) return { status: "fail", code: "PS_RECOVERY_001", detail: `recovery workflow ${wf} has no guardian.` };
   const age = env.now - last;
   if (age > rules.max_checkpoint_age_seconds)
-    return { status: "fail", code: "PS_RECOVERY_002", detail: `The last Upoch checkpoint is ${age}s old; maximum is ${rules.max_checkpoint_age_seconds}s.` };
-  return { status: "pass", detail: `Upoch workflow ${wf}: ${count} checkpoint(s), last ${age}s ago, ${guardians} guardian(s).` };
+    return { status: "fail", code: "PS_RECOVERY_002", detail: `The last recovery checkpoint is ${age}s old; maximum is ${rules.max_checkpoint_age_seconds}s.` };
+  return { status: "pass", detail: `recovery workflow ${wf}: ${count} checkpoint(s), last ${age}s ago, ${guardians} guardian(s).` };
 }
 
 // ---------------------------------------------------------------- loss limit (schema 1.3)
@@ -709,6 +726,66 @@ function accountStopCheck(policy: Policy, intent: Intent, env: Environment, sele
   return { status: "fail", code: "PS_PAUSED_001", detail: "The account engaged its emergency stop on the registry. Nothing that adds risk is co-signed until the account lifts it." };
 }
 
+// ---------------------------------------------------------------- schema 1.7
+
+/** Safe configuration selectors and the kinds each one changes (a call from the account to itself). */
+export const SAFE_CONFIG_SELECTORS: Record<string, { name: string; kinds: AccountConfigKind[] }> = {
+  "0x0d582f13": { name: "addOwnerWithThreshold", kinds: ["owners", "threshold"] },
+  "0xf8dc5dd9": { name: "removeOwner", kinds: ["owners", "threshold"] },
+  "0xe318b52b": { name: "swapOwner", kinds: ["owners"] },
+  "0x694e80c3": { name: "changeThreshold", kinds: ["threshold"] },
+  "0x610b5925": { name: "enableModule", kinds: ["modules"] },
+  "0xe009cfde": { name: "disableModule", kinds: ["modules"] },
+  "0xe19a9dd9": { name: "setGuard", kinds: ["guard"] },
+  "0xe068df37": { name: "setModuleGuard", kinds: ["guard"] },
+  "0xf08a0323": { name: "setFallbackHandler", kinds: ["fallback_handler"] },
+};
+
+function accountConfigCheck(policy: Policy, intent: Intent, selector: string | null): Outcome {
+  const hit = selector !== null && intent.to.toLowerCase() === intent.from.toLowerCase() ? SAFE_CONFIG_SELECTORS[selector] : undefined;
+  if (!hit) return { status: "pass", detail: "Not a change to the account's own configuration." };
+  const allowed = policy.account_config?.allow ?? [];
+  const missing = hit.kinds.filter((k) => !allowed.includes(k));
+  if (missing.length)
+    return { status: "fail", code: "PS_SAFE_001", detail: `${hit.name} changes the account's ${missing.join(" and ").replace("_", " ")}; the policy does not allow it.` };
+  return { status: "pass", detail: `${hit.name} is a configuration change the policy allows (${hit.kinds.join(", ")}).` };
+}
+
+export const CONTROL_MAX_AGE = 60;
+
+function controlCheck(policy: Policy, env: Environment): Outcome {
+  const b = policy.control_binding;
+  if (!b) return { status: "pass", detail: "The policy is not bound to a control fingerprint." };
+  const raw = env.control;
+  if (raw === undefined || raw === null)
+    return { status: "fail", code: "PS_STATE_001", detail: "The account's control fingerprint could not be read, so the request fails closed." };
+  const c = recordOf(raw, "control");
+  const guarded = boolOf(c.guarded, "control.guarded");
+  const age = env.now - intOf(c.observed_at, "control.observed_at");
+  const fp = str(c.fingerprint, "control.fingerprint").toLowerCase();
+  if (age > CONTROL_MAX_AGE) return { status: "fail", code: "PS_STATE_001", detail: `The control read is ${age}s old; maximum is ${CONTROL_MAX_AGE}s.` };
+  if (!guarded) return { status: "fail", code: "PS_CONTROL_001", detail: "The resolver reports this control path as unguarded, so no grant can be trusted." };
+  if (fp !== b.fingerprint.toLowerCase())
+    return { status: "fail", code: "PS_CONTROL_001", detail: `Control of the account changed since the policy was published (fingerprint ${fp}). Grants from the earlier controller are refused until the current controller publishes the policy again.` };
+  return { status: "pass", detail: "Control fingerprint matches the published policy." };
+}
+
+const WORD_ADDRESS = /^0{24}([0-9a-f]{40})$/;
+
+function denyFeedCheck(intent: Intent, env: Environment): Outcome {
+  const feed = env.deny_feed;
+  if (feed === undefined) return { status: "pass", detail: "No imported deny list is applied." };
+  if (!Array.isArray(feed) || feed.some((a) => typeof a !== "string")) bad("deny_feed must be an array of strings");
+  const set = new Set(feed.map((a) => a.toLowerCase()));
+  if (set.has(intent.to.toLowerCase())) return { status: "fail", code: "PS_POLICY_003", detail: `Target ${intent.to.toLowerCase()} is on an imported deny list.` };
+  const d = intent.data.toLowerCase();
+  for (let i = 10; i + 64 <= d.length; i += 64) {
+    const m = WORD_ADDRESS.exec(d.slice(i, i + 64));
+    if (m && set.has("0x" + m[1])) return { status: "fail", code: "PS_POLICY_003", detail: `The call names 0x${m[1]}, which is on an imported deny list.` };
+  }
+  return { status: "pass", detail: `No address in the call is on the imported deny lists (${set.size} entries).` };
+}
+
 // ---------------------------------------------------------------- token spend (schema 1.5)
 
 export const SPEND_INPUT_MAX_AGE = 60;
@@ -825,4 +902,106 @@ export function formatUsd(micros: bigint): string {
 
 export function describe(code: ReasonCode): string {
   return REASON_CODES[code];
+}
+
+// ---------------------------------------------------------------- treasury guard (schema 1.6)
+
+/** The simulation and the sell window must be this fresh for the treasury guard, seconds. */
+export const TREASURY_MAX_INPUT_AGE_SECONDS = 120;
+/** At or above this, an approval is unlimited. */
+const TREASURY_UNLIMITED = 2n ** 128n;
+
+/** The cap for the rolling 24 hours: the smaller of the absolute amount and the share of the window's holdings; null when neither is set. */
+export function treasuryCap(cap: { amount: string | null; pct_of_holdings_bps: number | null }, holdings: bigint): bigint | null {
+  let c: bigint | null = null;
+  if (cap.amount !== null) c = BigInt(cap.amount);
+  if (cap.pct_of_holdings_bps !== null) {
+    const p = (holdings * BigInt(cap.pct_of_holdings_bps)) / 10000n;
+    c = c === null || p < c ? p : c;
+  }
+  return c;
+}
+
+/** Project token this simulation sends to the guard's sell venues (what counts toward the daily cap); 0 when the guard is off. */
+export function treasurySold(policy: Policy | null, sim: AssetSimulation | null | undefined): bigint {
+  const g = policy?.treasury_guard;
+  if (!g?.enabled || !sim?.transfers_out) return 0n;
+  const pt = g.project_token.toLowerCase();
+  const venues = new Set(g.allowed_sell_venues.map((a) => a.toLowerCase()));
+  return sim.transfers_out.reduce((s, t) => (t.token.toLowerCase() === pt && venues.has(t.to.toLowerCase()) ? s + BigInt(t.amount) : s), 0n);
+}
+
+function treasuryCheck(policy: Policy, env: Environment): Outcome {
+  const g = policy.treasury_guard;
+  if (!g || !g.enabled) return { status: "pass", detail: "No treasury guard on this policy." };
+  // No shortcut for calls without a selector: a fallback or receive function can still run code, so every call is simulated.
+
+  const unknown = (why: string): Outcome => ({ status: "fail", code: "PS_SIM_002", detail: `${why} The project token's movement cannot be determined, so the request fails closed.` });
+  const raw = env.asset_simulation;
+  if (raw === undefined || raw === null) return unknown("Simulation unavailable.");
+  const sim = recordOf(raw, "asset_simulation");
+  const age = env.now - intOf(sim.observed_at, "observed_at");
+  if (age > TREASURY_MAX_INPUT_AGE_SECONDS) return unknown(`Simulation is ${age}s old; maximum is ${TREASURY_MAX_INPUT_AGE_SECONDS}s.`);
+  if (boolOf(sim.reverted, "reverted")) return unknown("The transaction reverts in simulation.");
+  if (sim.transfers_out === undefined) return unknown("The simulation does not list the account's transfers.");
+
+  const pt = g.project_token.toLowerCase();
+  const venues = new Set(g.allowed_sell_venues.map((a) => a.toLowerCase()));
+  const dests = new Set(g.allowed_destinations.map((a) => a.toLowerCase()));
+  const lps = new Set(g.lp_tokens.map((a) => a.toLowerCase()));
+
+  const transfers = listOf(sim.transfers_out, "transfers_out").map((x) => {
+    const o = recordOf(x, "transfers_out");
+    return { token: str(o.token, "transfers_out.token").toLowerCase(), to: str(o.to, "transfers_out.to").toLowerCase(), amount: amountOf(o.amount, "transfers_out.amount") };
+  });
+  const approvals = listOf(sim.approvals, "approvals").map((x) => {
+    const o = recordOf(x, "approvals");
+    return { token: str(o.token, "approvals.token").toLowerCase(), spender: str(o.spender, "approvals.spender").toLowerCase(), amount: amountOf(o.amount, "approvals.amount") };
+  });
+  const after = sim.allowances_after === undefined ? null : listOf(sim.allowances_after, "allowances_after").map((x) => {
+    const o = recordOf(x, "allowances_after");
+    return { token: str(o.token, "allowances_after.token").toLowerCase(), spender: str(o.spender, "allowances_after.spender").toLowerCase(), amount: amountOf(o.amount, "allowances_after.amount") };
+  });
+
+  // 1. Liquidity: a protected LP token never leaves the account and is never approved.
+  if (g.protect_liquidity) {
+    const out = transfers.find((t) => lps.has(t.token) && t.amount > 0n);
+    if (out) return { status: "fail", code: "PS_TREASURY_004", detail: `LP token ${out.token} would leave the account (to ${out.to}); liquidity is protected.` };
+    const ap = approvals.find((a) => lps.has(a.token) && a.amount > 0n);
+    if (ap) return { status: "fail", code: "PS_TREASURY_004", detail: `LP token ${ap.token} would be approved to ${ap.spender}; liquidity is protected.` };
+  }
+
+  // 2. Destinations: the project token goes only to an allowed destination or sell venue.
+  let sold = 0n;
+  for (const t of transfers) {
+    if (t.token !== pt || t.amount === 0n) continue;
+    if (venues.has(t.to)) sold += t.amount;
+    else if (!dests.has(t.to)) return { status: "fail", code: "PS_TREASURY_001", detail: `${t.amount} of the project token would go to ${t.to}, which is not an allowed destination or sell venue.` };
+  }
+
+  const ptApprovals = approvals.filter((a) => a.token === pt);
+  if (sold === 0n && ptApprovals.length === 0) return { status: "pass", detail: "The project token does not leave the account and is not approved." };
+
+  // 3 and 4 need the sell window.
+  const rawWin = env.treasury;
+  if (rawWin === undefined || rawWin === null) return { status: "fail", code: "PS_STATE_001", detail: "The 24-hour sell window is unavailable, so the cap cannot be enforced." };
+  const win = recordOf(rawWin, "treasury");
+  const winAge = env.now - intOf(win.observed_at, "treasury.observed_at");
+  if (winAge > TREASURY_MAX_INPUT_AGE_SECONDS) return { status: "fail", code: "PS_STATE_001", detail: `The sell window is ${winAge}s old; maximum is ${TREASURY_MAX_INPUT_AGE_SECONDS}s.` };
+  const used = amountOf(win.sold_24h, "treasury.sold_24h");
+  const cap = treasuryCap(g.daily_sell_cap, amountOf(win.holdings_at_window_start, "treasury.holdings_at_window_start"));
+  const left = cap === null ? null : cap > used + sold ? cap - used - sold : 0n;
+
+  // 3. Approvals: only to a venue, never unlimited, and never leaving more open than the cap has left.
+  for (const a of ptApprovals) {
+    if (a.amount >= TREASURY_UNLIMITED) return { status: "fail", code: "PS_TREASURY_003", detail: `Unlimited approval of the project token to ${a.spender}.` };
+    if (!venues.has(a.spender)) return { status: "fail", code: "PS_TREASURY_003", detail: `Approval of the project token to ${a.spender}, which is not an allowed sell venue.` };
+    const open = after ? (after.find((x) => x.token === pt && x.spender === a.spender)?.amount ?? 0n) : a.amount;
+    if (left !== null && open > left) return { status: "fail", code: "PS_TREASURY_003", detail: `Approval leaves ${open} of the project token open to ${a.spender}; only ${left} is left under the daily cap.` };
+  }
+
+  // 4. The daily cap over the rolling 24 hours.
+  if (cap !== null && used + sold > cap)
+    return { status: "fail", code: "PS_TREASURY_002", detail: `${used} sold in the last 24 hours + ${sold} now exceeds the daily cap of ${cap}.` };
+  return { status: "pass", detail: cap === null ? `Sells ${sold} through an allowed venue (no daily cap).` : `Sells ${sold}; ${used + sold} of the ${cap} daily cap after this.` };
 }

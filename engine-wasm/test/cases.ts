@@ -52,18 +52,18 @@ function assetSafety(r: Rng): Record<string, unknown> {
   };
 }
 
-/** Schema 1.2 Upoch recovery rules. */
-function upochRecovery(r: Rng): Record<string, unknown> {
+/** Schema 1.2 recovery provider rules. */
+function recoveryProvider(r: Rng): Record<string, unknown> {
   return {
-    require_upoch_recoverable: chance(r, 0.85),
+    require_recoverable: chance(r, 0.85),
     max_checkpoint_age_seconds: pick(r, [60, 3600, 604800, 31536000]),
     require_guardian: chance(r, 0.5),
     on_unavailable: pick(r, ["deny", "deny", "review"]),
   };
 }
 
-/** An Upoch workflow read, mostly well-formed and recoverable. */
-function upochStatus(r: Rng, now: number): Record<string, unknown> {
+/** An recovery workflow read, mostly well-formed and recoverable. */
+function recoveryStatus(r: Rng, now: number): Record<string, unknown> {
   const count = pick(r, [0, 1, 5, 22]);
   return {
     workflow_id: pick(r, ["", "9", "12", "12"]),
@@ -192,6 +192,34 @@ function assetSimulation(r: Rng, now: number): Record<string, unknown> {
   };
 }
 
+/** Schema 1.6 treasury guard over one of the generated tokens, mostly valid and enabled. */
+function treasuryGuard(r: Rng): Record<string, unknown> {
+  const venues = POOL.filter(() => chance(r, 0.4));
+  return {
+    enabled: chance(r, 0.9),
+    project_token: pick(r, TOKENS.slice(1)),
+    allowed_destinations: chance(r, 0.5) ? ["0x9999999999999999999999999999999999999999"] : [],
+    allowed_sell_venues: venues,
+    daily_sell_cap: {
+      amount: chance(r, 0.3) ? null : pick(r, ["0", "1000", digits(r, int(r, 1, 22))]),
+      pct_of_holdings_bps: chance(r, 0.6) ? null : pick(r, [0, 1, 500, 10000]),
+    },
+    approvals: "exact_to_venues",
+    protect_liquidity: chance(r, 0.5),
+    lp_tokens: chance(r, 0.5) ? [pick(r, TOKENS.slice(1))] : [],
+    locked_until: pick(r, [0, NOW + 86400]),
+  };
+}
+
+/** Transfers out of the account: to a pool, the insider, or anywhere the generator knows. */
+function transfersOut(r: Rng): Record<string, unknown>[] {
+  return Array.from({ length: pick(r, [0, 1, 1, 2, 3]) }, () => ({
+    token: pick(r, TOKENS.slice(1)),
+    to: pick(r, [...POOL, "0x9999999999999999999999999999999999999999"]),
+    amount: pick(r, ["0", "1000", digits(r, int(r, 1, 24))]),
+  }));
+}
+
 /** Make the declared intent match the simulation, so the later asset rules are reached. */
 function coherentAsset(r: Rng, intent: Record<string, unknown>, sim: Record<string, unknown>) {
   const spend = (sim.outflows as { token: string; amount: string }[]).map((o) => ({ ...o }));
@@ -260,7 +288,7 @@ function policyFor(r: Rng): unknown {
   }
   if (chance(r, 0.35)) {
     p.schema_version = chance(r, 0.96) ? "1.2" : "1.1";
-    p.upoch_recovery = upochRecovery(r);
+    p.recovery_provider = recoveryProvider(r);
   }
   if (chance(r, 0.3)) {
     p.schema_version = chance(r, 0.96) ? "1.3" : "1.2";
@@ -273,6 +301,10 @@ function policyFor(r: Rng): unknown {
   if (chance(r, 0.35)) {
     p.schema_version = chance(r, 0.96) ? "1.5" : "1.4";
     p.token_spend = tokenSpend(r);
+  }
+  if (chance(r, 0.3)) {
+    p.schema_version = chance(r, 0.96) ? "1.6" : "1.5";
+    p.treasury_guard = treasuryGuard(r);
   }
   if (chance(r, 0.06)) return mutatePolicy(r, p, int(r, 1, 3));
   return p;
@@ -309,8 +341,8 @@ export function evalCase(seed: number): EvalCase {
   };
   const sim = chance(r, 0.15) ? null : assetSimulation(r, now);
   if (sim !== null || chance(r, 0.5)) env.asset_simulation = sim;
-  const up = chance(r, 0.12) ? null : upochStatus(r, now);
-  if (up !== null || chance(r, 0.5)) env.upoch = up;
+  const up = chance(r, 0.12) ? null : recoveryStatus(r, now);
+  if (up !== null || chance(r, 0.5)) env.recovery = up;
   const snap = chance(r, 0.1) ? null : lossSnapshot(r, now);
   if (snap !== null || chance(r, 0.5)) env.loss_snapshot = snap;
   const proven = chance(r, 0.15) ? null : provenStatus(r, now);
@@ -326,6 +358,11 @@ export function evalCase(seed: number): EvalCase {
     }));
     if (chance(r, 0.1)) (sim.allowances_after as unknown[]).push({ token: pick(r, TOKENS.slice(1)), spender: pick(r, POOL), amount: pick(r, ["0", "5000"]) });
   }
+  if (sim && chance(r, 0.7)) sim.transfers_out = transfersOut(r);
+  if (chance(r, 0.6))
+    env.treasury = chance(r, 0.1)
+      ? null
+      : { observed_at: now - pick(r, [0, 4, 120, 121]), sold_24h: pick(r, ["0", "1000", digits(r, int(r, 1, 22))]), holdings_at_window_start: pick(r, ["0", digits(r, int(r, 1, 24))]) };
   // Four in ten cases start coherent (everything lines up for ALLOW or review), then take at most
   // one perturbation, so every check is reached and every outcome occurs.
   if (policy && typeof policy === "object" && !Array.isArray(policy) && chance(r, 0.4)) {
@@ -375,7 +412,7 @@ export function evalCase(seed: number): EvalCase {
         paused_agents: [],
       });
       (env.verified_code as Record<string, boolean>)[target] = chance(r, 0.9);
-      if (p.upoch_recovery && up && chance(r, 0.6)) Object.assign(up, { workflow_id: "12", linked: true, active: true, checkpoint_count: 3, last_checkpoint_at: now - 10, observed_at: now });
+      if (p.recovery_provider && up && chance(r, 0.6)) Object.assign(up, { workflow_id: "12", linked: true, active: true, checkpoint_count: 3, last_checkpoint_at: now - 10, observed_at: now });
       if (p.loss_limit && snap && chance(r, 0.6)) {
         Object.assign(snap, { observed_at: now, paused: chance(r, 0.7) ? null : snap.paused });
         if (chance(r, 0.3)) p.loss_limit.exit_addresses = [intent.to];
@@ -480,7 +517,7 @@ export function validateCase(seed: number): unknown {
     return mutatePolicy(r, { ...base, schema_version: "1.4", proven_record: provenRecord(r, base.limits) }, int(r, 0, 5));
   }
   if (chance(r, 0.2)) return mutatePolicy(r, { ...clone(EXAMPLE_POLICY), schema_version: "1.3", loss_limit: lossLimit(r) }, int(r, 0, 5));
-  if (chance(r, 0.25)) return mutatePolicy(r, { ...clone(EXAMPLE_POLICY), schema_version: "1.2", upoch_recovery: upochRecovery(r) }, int(r, 0, 5));
+  if (chance(r, 0.25)) return mutatePolicy(r, { ...clone(EXAMPLE_POLICY), schema_version: "1.2", recovery_provider: recoveryProvider(r) }, int(r, 0, 5));
   if (chance(r, 0.5)) return mutatePolicy(r, { ...clone(EXAMPLE_POLICY), schema_version: "1.1", asset_safety: assetSafety(r) }, int(r, 0, 5));
   return mutatePolicy(r, EXAMPLE_POLICY, int(r, 0, 5));
 }

@@ -40,9 +40,11 @@
         "1.2",
         "1.3",
         "1.4",
-        "1.5"
+        "1.5",
+        "1.6",
+        "1.7"
       ],
-      "description": "1.0; 1.1 adds asset_safety; 1.2 upoch_recovery; 1.3 loss_limit; 1.4 proven_record; 1.5 token_spend."
+      "description": "1.0; 1.1 adds asset_safety; 1.2 recovery_provider; 1.3 loss_limit; 1.4 proven_record; 1.5 token_spend; 1.6 treasury_guard."
     },
     "policy_id": {
       "type": "string",
@@ -250,18 +252,18 @@
         }
       }
     },
-    "upoch_recovery": {
+    "recovery_provider": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Schema 1.2: the agent must be recoverable on Upoch.",
+      "description": "Schema 1.2: the agent must be recoverable with the recovery provider.",
       "required": [
-        "require_upoch_recoverable",
+        "require_recoverable",
         "max_checkpoint_age_seconds",
         "require_guardian",
         "on_unavailable"
       ],
       "properties": {
-        "require_upoch_recoverable": {
+        "require_recoverable": {
           "type": "boolean"
         },
         "max_checkpoint_age_seconds": {
@@ -436,6 +438,155 @@
         "require_output_to_account": {
           "type": "boolean",
           "description": "A contract call that spends tokens must bring something back into the account (a swap's output)."
+        }
+      }
+    },
+    "treasury_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Schema 1.6: anti-rug rules for an agent's treasury of its own project token. Every movement of the project token out of the account is read from the simulation: it may go only to an allowed destination or sell venue (PS_TREASURY_001), sells count toward a rolling 24-hour cap (PS_TREASURY_002), approvals go only to a venue, never unlimited and never above the cap left (PS_TREASURY_003), and protected LP tokens never leave the account (PS_TREASURY_004). Before locked_until, no change may loosen this section (PS_TREASURY_005).",
+      "required": [
+        "enabled",
+        "project_token",
+        "allowed_destinations",
+        "allowed_sell_venues",
+        "daily_sell_cap",
+        "approvals",
+        "protect_liquidity",
+        "lp_tokens",
+        "locked_until"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "project_token": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "allowed_destinations": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          }
+        },
+        "allowed_sell_venues": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          }
+        },
+        "daily_sell_cap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amount",
+            "pct_of_holdings_bps"
+          ],
+          "properties": {
+            "amount": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]{0,77})$"
+                }
+              ],
+              "description": "Base units per rolling 24 hours; null: not used."
+            },
+            "pct_of_holdings_bps": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                }
+              ],
+              "description": "Share of the holdings at the window start, basis points; null: not used. With both set, the smaller applies."
+            }
+          }
+        },
+        "approvals": {
+          "const": "exact_to_venues"
+        },
+        "protect_liquidity": {
+          "type": "boolean"
+        },
+        "lp_tokens": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          }
+        },
+        "locked_until": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32503680000,
+          "description": "Unix seconds; 0: not locked."
+        }
+      }
+    },
+    "account_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allow"
+      ],
+      "description": "Schema 1.7: a call from the account to itself that changes its owners, threshold, modules, guard (or module guard) or fallback handler is denied (PS_SAFE_001) unless its kind is listed. Absent: none is allowed, on every schema version. A listed kind still has to pass the contract and selector allowlists.",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "owners",
+              "threshold",
+              "modules",
+              "guard",
+              "fallback_handler"
+            ]
+          }
+        }
+      }
+    },
+    "control_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resolver",
+        "token",
+        "token_id",
+        "fingerprint"
+      ],
+      "description": "Schema 1.7: owner-side authority bound to a Department of Jazz Standard No. 1 control fingerprint. When the resolver reports another fingerprint (a sale, a Safe owner, module, guard or handler change, a re-delegated EIP-7702 holder) or an unguarded path, every decision is denied (PS_CONTROL_001) and no member may publish, queue or approve until the current controller publishes the policy again. An unreadable resolver fails closed (PS_STATE_001).",
+      "properties": {
+        "resolver": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$",
+          "description": "A Standard No. 1 resolver the deployment trusts."
+        },
+        "token": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "token_id": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^0x[0-9a-f]{64}$"
         }
       }
     }

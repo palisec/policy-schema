@@ -7,7 +7,7 @@ export type Hex = `0x${string}`;
 
 /** The version new policies are written in. 1.0 documents stay valid; 1.1 adds `asset_safety`. */
 export const SCHEMA_VERSION = "1.1" as const;
-export const SCHEMA_VERSIONS = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"] as const;
+export const SCHEMA_VERSIONS = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7"] as const;
 export type SchemaVersion = (typeof SCHEMA_VERSIONS)[number];
 
 /** Native ETH in balance changes and declared intent (the common 0xEeee… convention), lowercase. */
@@ -33,13 +33,13 @@ export interface AssetSafety {
   max_simulation_age_seconds: number;
 }
 
-/** Schema 1.2: the agent must be recoverable on Upoch, read from chain before evaluation. */
-export interface UpochRecovery {
-  require_upoch_recoverable: boolean;
+/** Schema 1.2: the agent must be recoverable with the recovery provider, read from chain before evaluation. */
+export interface RecoveryProvider {
+  require_recoverable: boolean;
   /** The newest checkpoint may be at most this old. */
   max_checkpoint_age_seconds: number;
   require_guardian: boolean;
-  /** Upoch data cannot be read: deny (default) or hold for a human. Never allow. */
+  /** recovery provider data cannot be read: deny (default) or hold for a human. Never allow. */
   on_unavailable: "deny" | "review";
 }
 
@@ -110,6 +110,78 @@ export interface TokenSpend {
   require_output_to_account: boolean;
 }
 
+/**
+ * Treasury guard (schema 1.6): anti-rug rules for an agent's treasury of its own project token. Every
+ * movement of the project token out of the account is read from the simulation, so direct transfers,
+ * routers, multicalls and unknown contracts are all judged by what they actually move.
+ */
+export interface TreasuryGuard {
+  enabled: boolean;
+  /** The project token the rules protect. */
+  project_token: Address;
+  /** Where the project token may be sent (for example a vesting contract). Everything else is denied. */
+  allowed_destinations: Address[];
+  /** Routers, pools or bonding curves the token may be sold through; tokens sent to them count as sells. */
+  allowed_sell_venues: Address[];
+  /** Sells per rolling 24 hours: an absolute amount and/or a share of the holdings at the window's start. Null: not used. */
+  daily_sell_cap: { amount: UintString | null; pct_of_holdings_bps: number | null };
+  /** Approvals of the project token: only to a sell venue, never unlimited, never more than the cap left. */
+  approvals: "exact_to_venues";
+  /** When true, the listed LP tokens can never leave the account or be approved. */
+  protect_liquidity: boolean;
+  /** ERC-20 LP tokens for the project token held by the account. */
+  lp_tokens: Address[];
+  /** Unix seconds. Before it, no change may loosen this section (rejected, not delayed). 0: not locked. */
+  locked_until: number;
+}
+
+/** Changes to a Safe's own configuration, by kind (schema 1.7). */
+export const ACCOUNT_CONFIG_KINDS = ["owners", "threshold", "modules", "guard", "fallback_handler"] as const;
+export type AccountConfigKind = (typeof ACCOUNT_CONFIG_KINDS)[number];
+
+/**
+ * Account configuration (schema 1.7). A call from the account to itself that changes its owners, threshold,
+ * modules, guard or fallback handler is denied (PS_SAFE_001) unless its kind is listed here. Absent: none allowed,
+ * on every schema version. A listed kind still has to pass the contract and selector allowlists.
+ */
+export interface AccountConfig {
+  allow: AccountConfigKind[];
+}
+
+/**
+ * Control binding (schema 1.7, Department of Jazz Standard No. 1). The policy names the token whose ownership path
+ * controls the account and the control fingerprint at publication. When the resolver reports another fingerprint
+ * (a sale, a Safe owner, module, guard or handler change, a re-delegated EIP-7702 holder) or an unguarded path,
+ * every decision is denied (PS_CONTROL_001) until the current controller publishes the policy again.
+ */
+export interface ControlBinding {
+  /** A Standard No. 1 resolver this deployment trusts (v1.2 on Robinhood Chain). */
+  resolver: Address;
+  token: Address;
+  token_id: UintString;
+  /** bytes32, lowercase hex. */
+  fingerprint: Hex;
+}
+
+/** The resolver's answer for a control binding, read by the server just before evaluation (schema 1.7). */
+export interface ControlStatus {
+  root: Address;
+  fingerprint: Hex;
+  guarded: boolean;
+  /** Unix seconds of the read. */
+  observed_at: number;
+}
+
+/** The project token's sells in the rolling 24 hours before this decision, read by the server (schema 1.6). */
+export interface TreasuryWindow {
+  /** Unix seconds of the read. */
+  observed_at: number;
+  /** Project token sold through the allowed venues in the last 24 hours, base units. */
+  sold_24h: UintString;
+  /** The account's project-token balance at the start of the 24-hour window, base units. */
+  holdings_at_window_start: UintString;
+}
+
 /** Prices for the tokens a transaction spends, read before evaluation (schema 1.5). */
 export interface SpendPrices {
   /** Unix seconds of the read. */
@@ -149,8 +221,8 @@ export interface LossSnapshot {
   unavailable: Address[];
 }
 
-/** The agent's Upoch workflow as read from the Upoch ledger contract; workflow_id "" when none is set. */
-export interface UpochStatus {
+/** The agent's recovery workflow as read from the recovery provider ledger contract; workflow_id "" when none is set. */
+export interface RecoveryStatus {
   workflow_id: string;
   /** Unix seconds of the read. */
   observed_at: number;
@@ -191,6 +263,8 @@ export interface AssetSimulation {
    * amounts instead.
    */
   allowances_after?: { token: Address; spender: Address; amount: UintString }[];
+  /** Every ERC-20 transfer out of the account during the operation, with its recipient. Absent: unknown. */
+  transfers_out?: { token: Address; to: Address; amount: UintString }[];
   /** Sell leg for received tokens; null when nothing was received or no leg could be built. */
   sell: { reverted: boolean } | null;
   /** Highest transfer tax seen on the buy or sell leg, basis points; null if nothing was received. */
@@ -238,13 +312,19 @@ export interface Policy {
   /** Schema 1.1 and later. Absent means off. */
   asset_safety?: AssetSafety;
   /** Schema 1.2. Absent means off. */
-  upoch_recovery?: UpochRecovery;
+  recovery_provider?: RecoveryProvider;
   /** Schema 1.3. Absent means off. */
   loss_limit?: LossLimit;
   /** Schema 1.4. Absent means off. */
   proven_record?: ProvenRecord;
   /** Schema 1.5. Absent means off: the limits count ETH and the fee only. */
   token_spend?: TokenSpend;
+  /** Schema 1.6. Absent means off. */
+  treasury_guard?: TreasuryGuard;
+  /** Schema 1.7. Absent: no change to the account's own configuration is allowed. */
+  account_config?: AccountConfig;
+  /** Schema 1.7. Absent means off. */
+  control_binding?: ControlBinding;
 }
 
 /** A proposed action from an agent. Typed intent, never free text. */
@@ -274,8 +354,8 @@ export interface Environment {
   paused_agents: string[];
   /** Simulation of this exact operation; absent or null means unavailable (fails closed). */
   asset_simulation?: AssetSimulation | null;
-  /** Upoch: the agent's Upoch workflow; absent or null means unavailable (fails closed when required). */
-  upoch?: UpochStatus | null;
+  /** the recovery provider: the agent's recovery workflow; absent or null means unavailable (fails closed when required). */
+  recovery?: RecoveryStatus | null;
   /** Loss limits: the account's value; absent or null means unavailable (fails closed when a loss limit is on). */
   loss_snapshot?: LossSnapshot | null;
   /** Proven on Zolva: the agent's record; absent or null means the policy's own limits apply. */
@@ -288,6 +368,15 @@ export interface Environment {
   registry_stop?: { held_by_account: boolean; observed_at: number } | null;
   /** Token spend limits: prices for spent tokens; absent or null means none (spent tokens fail closed). */
   spend_prices?: SpendPrices | null;
+  /** Treasury guard: the 24-hour sell window; absent or null means unavailable (fails closed when a sell or approval needs it). */
+  treasury?: TreasuryWindow | null;
+  /** Control binding: the resolver's answer; absent or null means unavailable (fails closed when the policy is bound). */
+  control?: ControlStatus | null;
+  /**
+   * Imported deny lists (for example a poisoner feed), lowercase addresses. Absent: none applied. The target and
+   * every address-shaped argument of the calldata are checked; a match is denied (PS_POLICY_003).
+   */
+  deny_feed?: string[];
 }
 
 export type ReservationState = "reserved" | "pending_approval" | "released" | "finalized";
