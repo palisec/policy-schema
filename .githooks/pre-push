@@ -1,0 +1,9 @@
+#!/bin/sh
+# Repository guard on every commit being pushed (scripts/guard.mjs), including signatures. Never bypass it.
+z=0000000000000000000000000000000000000000
+while read -r lref lsha rref rsha; do
+  [ "$lsha" = "$z" ] && continue
+  if [ "$rsha" = "$z" ]; then base=$(git merge-base "$lsha" origin/main 2>/dev/null || echo "$z"); else base="$rsha"; fi
+  GUARD_SIGNATURES=1 node scripts/guard.mjs --range "$base..$lsha" || exit 1
+done
+exit 0
