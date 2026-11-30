@@ -29,3 +29,5 @@ jobs:
           else range="$(git merge-base origin/main "$HEAD")..$HEAD"; fi
           echo "range $range"
           node scripts/guard.mjs --range "$range"
+      - name: Guard every tracked file at this commit (whole contents, archives too)
+        run: node scripts/guard.mjs --tree

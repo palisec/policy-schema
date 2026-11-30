@@ -141,8 +141,22 @@ if (mode === "--staged") {
   }
   if (process.env.GUARD_SIGNATURES === "1")
     for (const c of list) if (!["G", "U"].includes(git("show", "-s", "--format=%G?", c).trim())) report(c.slice(0, 8), "commit is not signed");
+} else if (mode === "--tree") {
+  // Every tracked file at the checked-out commit, whole contents (not only the lines a commit adds): no name from the
+  // blocked lists may appear anywhere, including inside zip and gzip archives the repository serves.
+  const blocked = (text) => [...tokens(text)].some((t) => { const d = h(t); return TOKENS.has(d) || NEW_TOKENS.has(d); });
+  for (const f of git("ls-files", "-z").split("\0").filter(Boolean)) {
+    if (f === SELF) continue;
+    for (const t of tokens(f)) if (TOKENS.has(h(t)) || NEW_TOKENS.has(h(t))) report(f, "a blocked name in a file name");
+    let data;
+    try { data = readFileSync(f); } catch { continue; }
+    let text = data.toString("utf8");
+    if (/\.(whl|zip)$/i.test(f)) text = execFileSync("unzip", ["-p", f], { encoding: "latin1", maxBuffer: 256 * 1024 * 1024 });
+    else if (/\.(tgz|gz)$/i.test(f)) text = execFileSync("tar", ["-xzOf", f], { encoding: "latin1", maxBuffer: 256 * 1024 * 1024 });
+    if (blocked(text)) report(f, "a blocked name in the file contents");
+  }
 } else {
-  console.error("usage: guard.mjs --staged | --message <file> | --range <a>..<b>");
+  console.error("usage: guard.mjs --staged | --message <file> | --range <a>..<b> | --tree");
   process.exit(2);
 }
 
