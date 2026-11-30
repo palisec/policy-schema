@@ -4,7 +4,7 @@
 use crate::js::{int_in, is_address, is_policy_id, is_selector, is_uint, js_keys};
 use serde_json::{json, Map, Value};
 
-pub const SCHEMA_VERSIONS: [&str; 6] = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"];
+pub const SCHEMA_VERSIONS: [&str; 8] = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7"];
 const MAX_ALLOWLIST: usize = 256;
 const MAX_SELECTORS: usize = 64;
 const MAX_LOSS_ADDRESSES: usize = 16;
@@ -70,13 +70,13 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     };
     let mut v = Validator { errors: Vec::new() };
     v.fields(
-        doc,
+        &without_schema_17_fields(doc),
         "$",
-        &["schema_version", "policy_id", "version", "account", "status", "limits", "cooldowns", "contracts", "human_approval", "failure_mode", "asset_safety", "recovery_provider", "loss_limit", "proven_record", "token_spend"],
+        &["schema_version", "policy_id", "version", "account", "status", "limits", "cooldowns", "contracts", "human_approval", "failure_mode", "asset_safety", "recovery_provider", "loss_limit", "proven_record", "token_spend", "treasury_guard"],
     );
 
     if !matches!(doc.get("schema_version"), Some(Value::String(s)) if SCHEMA_VERSIONS.contains(&s.as_str())) {
-        v.err("$.schema_version", "must be \"1.0\", \"1.1\", \"1.2\", \"1.3\", \"1.4\" or \"1.5\"");
+        v.err("$.schema_version", "must be \"1.0\", \"1.1\", \"1.2\", \"1.3\", \"1.4\", \"1.5\", \"1.6\" or \"1.7\"");
     }
     if !matches!(doc.get("policy_id"), Some(Value::String(s)) if is_policy_id(s)) {
         v.err("$.policy_id", "must be 3-64 chars of a-z, 0-9, _");
@@ -167,7 +167,7 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     }
 
     if doc.contains_key("asset_safety") {
-        if !matches!(doc.get("schema_version"), Some(Value::String(s)) if s == "1.1" || s == "1.2" || s == "1.3" || s == "1.4" || s == "1.5") {
+        if !at_least(doc.get("schema_version"), "1.1") {
             v.err("$.asset_safety", "requires schema_version \"1.1\" or later");
         }
         if let Some(safety) = v.obj(doc, "asset_safety", "$") {
@@ -198,7 +198,7 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     }
 
     if doc.contains_key("recovery_provider") {
-        if !matches!(doc.get("schema_version"), Some(Value::String(s)) if s == "1.2" || s == "1.3" || s == "1.4" || s == "1.5") {
+        if !at_least(doc.get("schema_version"), "1.2") {
             v.err("$.recovery_provider", "requires schema_version \"1.2\" or later");
         }
         if let Some(up) = v.obj(doc, "recovery_provider", "$") {
@@ -214,7 +214,7 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     }
 
     if doc.contains_key("loss_limit") {
-        if !matches!(doc.get("schema_version"), Some(Value::String(s)) if s == "1.3" || s == "1.4" || s == "1.5") {
+        if !at_least(doc.get("schema_version"), "1.3") {
             v.err("$.loss_limit", "requires schema_version \"1.3\" or later");
         }
         if let Some(loss) = v.obj(doc, "loss_limit", "$") {
@@ -271,7 +271,7 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     }
 
     if doc.contains_key("proven_record") {
-        if !matches!(doc.get("schema_version"), Some(Value::String(s)) if s == "1.4" || s == "1.5") {
+        if !at_least(doc.get("schema_version"), "1.4") {
             v.err("$.proven_record", "requires schema_version \"1.4\" or later");
         }
         if let Some(pr) = v.obj(doc, "proven_record", "$") {
@@ -301,8 +301,8 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
     }
 
     if doc.contains_key("token_spend") {
-        if doc.get("schema_version") != Some(&Value::String("1.5".into())) {
-            v.err("$.token_spend", "requires schema_version \"1.5\"");
+        if !at_least(doc.get("schema_version"), "1.5") {
+            v.err("$.token_spend", "requires schema_version \"1.5\" or later");
         }
         if let Some(ts) = v.obj(doc, "token_spend", "$") {
             let p = "$.token_spend";
@@ -317,7 +317,103 @@ pub fn validate(doc: &Value) -> Vec<(String, String)> {
         }
     }
 
+    if doc.contains_key("treasury_guard") {
+        if !at_least(doc.get("schema_version"), "1.6") {
+            v.err("$.treasury_guard", "requires schema_version \"1.6\" or later");
+        }
+        if let Some(tg) = v.obj(doc, "treasury_guard", "$") {
+            let p = "$.treasury_guard";
+            v.fields(
+                tg,
+                p,
+                &["enabled", "project_token", "allowed_destinations", "allowed_sell_venues", "daily_sell_cap", "approvals", "protect_liquidity", "lp_tokens", "locked_until"],
+            );
+            v.bool(tg, "enabled", p);
+            if !matches!(tg.get("project_token"), Some(Value::String(s)) if is_address(s)) {
+                v.err(format!("{p}.project_token"), "must be an address");
+            }
+            for k in ["allowed_destinations", "allowed_sell_venues", "lp_tokens"] {
+                let ok = matches!(tg.get(k), Some(Value::Array(a)) if a.len() <= 32 && a.iter().all(|x| matches!(x, Value::String(s) if is_address(s))));
+                if !ok {
+                    v.err(format!("{p}.{k}"), "must be a list of at most 32 addresses");
+                }
+            }
+            if let Some(cap) = v.obj(tg, "daily_sell_cap", p) {
+                let q = format!("{p}.daily_sell_cap");
+                v.fields(cap, &q, &["amount", "pct_of_holdings_bps"]);
+                if !matches!(cap.get("amount"), Some(Value::Null)) && !matches!(cap.get("amount"), Some(Value::String(s)) if crate::js::is_uint(s)) {
+                    v.err(format!("{q}.amount"), "must be a base-unit amount or null");
+                }
+                let pct = cap.get("pct_of_holdings_bps");
+                if !matches!(pct, Some(Value::Null)) && !matches!(pct.and_then(crate::js::int), Some(n) if (0..=10000).contains(&n)) {
+                    v.err(format!("{q}.pct_of_holdings_bps"), "must be an integer from 0 to 10000 or null");
+                }
+            }
+            if tg.get("approvals") != Some(&Value::String("exact_to_venues".into())) {
+                v.err(format!("{p}.approvals"), "must be \"exact_to_venues\"");
+            }
+            v.bool(tg, "protect_liquidity", p);
+            v.int(tg, "locked_until", p, 0, 32503680000);
+        }
+    }
+
+    if doc.contains_key("account_config") {
+        if !at_least(doc.get("schema_version"), "1.7") {
+            v.err("$.account_config", "requires schema_version \"1.7\" or later");
+        }
+        if let Some(ac) = v.obj(doc, "account_config", "$") {
+            v.fields(ac, "$.account_config", &["allow"]);
+            const KINDS: [&str; 5] = ["owners", "threshold", "modules", "guard", "fallback_handler"];
+            let ok = match ac.get("allow") {
+                Some(Value::Array(a)) => a.iter().enumerate().all(|(i, x)| {
+                    !a[..i].contains(x) && matches!(x, Value::String(s) if KINDS.contains(&s.as_str()))
+                }),
+                _ => false,
+            };
+            if !ok {
+                v.err("$.account_config.allow", "must be a list of distinct kinds: \"owners\", \"threshold\", \"modules\", \"guard\", \"fallback_handler\"");
+            }
+        }
+    }
+
+    if doc.contains_key("control_binding") {
+        if !at_least(doc.get("schema_version"), "1.7") {
+            v.err("$.control_binding", "requires schema_version \"1.7\" or later");
+        }
+        if let Some(cb) = v.obj(doc, "control_binding", "$") {
+            let p = "$.control_binding";
+            v.fields(cb, p, &["resolver", "token", "token_id", "fingerprint"]);
+            for k in ["resolver", "token"] {
+                if !matches!(cb.get(k), Some(Value::String(s)) if is_address(s)) {
+                    v.err(format!("{p}.{k}"), "must be an address");
+                }
+            }
+            v.uint(cb, "token_id", p);
+            let fp_ok = matches!(cb.get("fingerprint"), Some(Value::String(s)) if s.len() == 66 && s.starts_with("0x") && s[2..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+            if !fp_ok {
+                v.err(format!("{p}.fingerprint"), "must be 32 bytes of lowercase hex");
+            }
+        }
+    }
+
     v.errors
+}
+
+/// The top-level document without the schema 1.7 sections, which are checked in their own blocks below.
+fn without_schema_17_fields(doc: &Map<String, Value>) -> Map<String, Value> {
+    let mut d = doc.clone();
+    d.remove("account_config");
+    d.remove("control_binding");
+    d
+}
+
+/// The document's schema version is `min` or later (unknown versions never are).
+fn at_least(version: Option<&Value>, min: &str) -> bool {
+    let Some(Value::String(s)) = version else { return false };
+    match (SCHEMA_VERSIONS.iter().position(|x| x == s), SCHEMA_VERSIONS.iter().position(|x| *x == min)) {
+        (Some(i), Some(j)) => i >= j,
+        _ => false,
+    }
 }
 
 /// `a < b` for canonical decimal integer strings (no leading zeros).

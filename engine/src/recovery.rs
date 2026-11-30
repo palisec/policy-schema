@@ -35,10 +35,10 @@ fn bool_of(o: &Map<String, Value>, k: &str) -> Res<bool> {
 pub fn check(policy: &Value, env: &Value, now: i64) -> Res<Asset> {
     let rules = match policy.get("recovery_provider") {
         Some(Value::Object(r)) => r,
-        _ => return Ok(Pass("recovery provider is not required by this policy.".into())),
+        _ => return Ok(Pass("Recovery with a provider is not required by this policy.".into())),
     };
     if rules.get("require_recoverable") != Some(&Value::Bool(true)) {
-        return Ok(Pass("recovery provider is not required by this policy.".into()));
+        return Ok(Pass("Recovery with a provider is not required by this policy.".into()));
     }
     let review = rules.get("on_unavailable").and_then(Value::as_str) == Some("review");
     let unavailable = |why: String| -> Asset {
@@ -65,7 +65,7 @@ pub fn check(policy: &Value, env: &Value, now: i64) -> Res<Asset> {
     let guardians = int_of(u.get("guardians"), "guardians")?;
     let read_age = now - observed;
     if read_age > RECOVERY_READ_MAX_AGE {
-        return Ok(unavailable(format!("recovery provider data is {read_age}s old; maximum is {RECOVERY_READ_MAX_AGE}s.")));
+        return Ok(unavailable(format!("Recovery provider data is {read_age}s old; maximum is {RECOVERY_READ_MAX_AGE}s.")));
     }
     if wf.is_empty() {
         return Ok(Fail("PS_RECOVERY_001", "No recovery workflow is set for this agent.".into()));
