@@ -1,0 +1,3 @@
+#!/bin/sh
+# Repository guard on what is about to be committed (scripts/guard.mjs). Never bypass it.
+exec node scripts/guard.mjs --staged

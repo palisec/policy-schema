@@ -1,0 +1,3 @@
+#!/bin/sh
+# Repository guard on the commit message (scripts/guard.mjs).
+exec node scripts/guard.mjs --message "$1"
