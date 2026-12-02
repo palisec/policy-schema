@@ -16,9 +16,9 @@
     "@palisec/policy-schema": "*"
   },
   "devDependencies": {
-    "@types/node": "^22",
-    "typescript": "^5",
-    "vitest": "^5.1.0"
+    "@types/node": "^26",
+    "typescript": "^7",
+    "vitest": "^5.1.2"
   },
   "license": "MIT"
 }
